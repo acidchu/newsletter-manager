@@ -1,8 +1,8 @@
 <?php
 /*
 Plugin Name: Newsletter Manager
-Description: 
-Version: 2.1
+Description: Upload school newsletter PDFs and display them by week, term, and year.
+Version: 2.3
 Author: Bevan matsacos
 */
 
@@ -17,7 +17,7 @@ function newsletter_manager_menu() {
     add_menu_page(
         'Newsletter Manager', // Page title
         'Newsletter Manager', // Menu title
-        'manage_options', // Capability required
+        'upload_files', // Authors and above can manage newsletters
         'newsletter-manager', // Menu slug
         'newsletter_manager_dashboard', // Function to display the page
         'dashicons-admin-generic', // Icon
@@ -29,7 +29,7 @@ function newsletter_manager_menu() {
         'newsletter-manager', // Parent slug
         'Newsletters', // Page title
         'Newsletters', // Menu title
-        'manage_options', // Capability required
+        'upload_files', // Authors and above can manage newsletters
         'newsletter-manager', // Menu slug (same as parent to make it the default)
         'newsletter_manager_dashboard' // Function to display the page
     );
@@ -49,86 +49,328 @@ function newsletter_manager_menu() {
         'newsletter-manager', // Parent slug
         'Newsletter Archive', // Page title
         'Archive', // Menu title
-        'manage_options', // Capability required
+        'upload_files', // Authors and above can manage the archive
         'newsletter-manager-archive', // Menu slug
         'newsletter_manager_archive_page' // Function to display the page
     );
 }
 add_action('admin_menu', 'newsletter_manager_menu');
 
-// Create tables on plugin activation
+// Create or update tables. Also runs from the admin, so an existing site
+// picks up new columns without a deactivate/activate cycle.
 function newsletter_manager_create_table() {
     global $wpdb;
     $table_name = $wpdb->prefix . 'newsletter_manager_entries';
     $archive_table_name = $wpdb->prefix . 'newsletter_manager_entries_archive';
-    
+
     $charset_collate = $wpdb->get_charset_collate();
 
-    $sql = "CREATE TABLE IF NOT EXISTS $table_name (
+    $sql = "CREATE TABLE $table_name (
         id mediumint(9) NOT NULL AUTO_INCREMENT,
-        display_name varchar(100) NOT NULL,
-        file_name varchar(100) NOT NULL,
-        week int(2) NOT NULL,
-        term int(1) NOT NULL,
-        year int(4) NOT NULL DEFAULT YEAR(CURRENT_TIMESTAMP),
-        created_at datetime DEFAULT CURRENT_TIMESTAMP,
+        display_name varchar(255) NOT NULL,
+        file_name varchar(255) NOT NULL,
+        week smallint(5) NOT NULL,
+        term tinyint(3) NOT NULL,
+        year smallint(5) NOT NULL DEFAULT 0,
+        created_at datetime DEFAULT NULL,
         PRIMARY KEY  (id)
     ) $charset_collate;";
 
-    $archive_sql = "CREATE TABLE IF NOT EXISTS $archive_table_name (
+    $archive_sql = "CREATE TABLE $archive_table_name (
         id mediumint(9) NOT NULL AUTO_INCREMENT,
-        display_name varchar(100) NOT NULL,
-        file_name varchar(100) NOT NULL,
-        week int(2) NOT NULL,
-        term int(1) NOT NULL,
-        year int(4) NOT NULL,
-        created_at datetime NOT NULL,
-        archived_at datetime DEFAULT CURRENT_TIMESTAMP,
+        display_name varchar(255) NOT NULL,
+        file_name varchar(255) NOT NULL,
+        week smallint(5) NOT NULL,
+        term tinyint(3) NOT NULL,
+        year smallint(5) NOT NULL DEFAULT 0,
+        created_at datetime DEFAULT NULL,
+        archived_at datetime DEFAULT NULL,
         PRIMARY KEY  (id)
     ) $charset_collate;";
 
-    require_once(ABSPATH . 'wp-admin/includes/upgrade.php');
+    require_once ABSPATH . 'wp-admin/includes/upgrade.php';
     dbDelta($sql);
     dbDelta($archive_sql);
 
-    // Check if year column exists, if not add it
-    $row = $wpdb->get_results("SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS 
-        WHERE TABLE_SCHEMA = '" . DB_NAME . "' 
-        AND TABLE_NAME = '$table_name' 
-        AND COLUMN_NAME = 'year'");
-        
-    if(empty($row)){
-        $wpdb->query("ALTER TABLE $table_name ADD year int(4) NOT NULL DEFAULT YEAR(CURRENT_TIMESTAMP) AFTER term");
-    }
+    newsletter_manager_ensure_column($table_name, 'year', 'smallint(5) NOT NULL DEFAULT 0');
+    newsletter_manager_ensure_column($archive_table_name, 'year', 'smallint(5) NOT NULL DEFAULT 0');
+    newsletter_manager_ensure_column($archive_table_name, 'archived_at', 'datetime DEFAULT NULL');
+    newsletter_manager_widen_name_column($table_name, 'display_name');
+    newsletter_manager_widen_name_column($table_name, 'file_name');
+    newsletter_manager_widen_name_column($archive_table_name, 'display_name');
+    newsletter_manager_widen_name_column($archive_table_name, 'file_name');
 }
 
-// Create plugin directory on activation
+function newsletter_manager_widen_name_column($table_name, $column_name) {
+    global $wpdb;
+
+    $info = $wpdb->get_row($wpdb->prepare("SHOW COLUMNS FROM `$table_name` LIKE %s", $column_name));
+    if (!$info || !preg_match('/varchar\((\d+)\)/i', $info->Type, $matches)) {
+        return;
+    }
+
+    if (intval($matches[1]) >= 255) {
+        return;
+    }
+
+    $wpdb->query("ALTER TABLE `$table_name` MODIFY `$column_name` varchar(255) NOT NULL");
+}
+
+function newsletter_manager_ensure_column($table_name, $column_name, $definition) {
+    global $wpdb;
+
+    $column = $wpdb->get_var($wpdb->prepare("SHOW COLUMNS FROM `$table_name` LIKE %s", $column_name));
+    if ($column === $column_name) {
+        return;
+    }
+
+    $wpdb->query("ALTER TABLE `$table_name` ADD `$column_name` $definition");
+}
+
+function newsletter_manager_maybe_upgrade() {
+    if (get_option('newsletter_manager_db_version') === '3') {
+        return;
+    }
+
+    newsletter_manager_create_table();
+
+    global $wpdb;
+    $table_name = $wpdb->prefix . 'newsletter_manager_entries';
+    $info = $wpdb->get_row($wpdb->prepare("SHOW COLUMNS FROM `$table_name` LIKE %s", 'display_name'));
+    if ($info && preg_match('/varchar\((\d+)\)/i', $info->Type, $matches) && intval($matches[1]) >= 255) {
+        update_option('newsletter_manager_db_version', '3');
+    }
+}
+add_action('admin_init', 'newsletter_manager_maybe_upgrade');
+
+// Create the upload directory on activation
 register_activation_hook(__FILE__, 'newsletter_manager_create_directory');
 
 function newsletter_manager_create_directory() {
-    // Create database table
     newsletter_manager_create_table();
-    
-    // Create uploads directory in plugin folder
-    $upload_dir = plugin_dir_path(__FILE__) . 'uploads';
-    if (!file_exists($upload_dir)) {
-        wp_mkdir_p($upload_dir);
-        // Create .htaccess to protect direct access if needed
-        file_put_contents($upload_dir . '/.htaccess', 'Options -Indexes');
+    newsletter_manager_get_upload_dir();
+}
+
+function newsletter_manager_ensure_upload_dir($path) {
+    if (!file_exists($path)) {
+        wp_mkdir_p($path);
+    }
+
+    $index = trailingslashit($path) . 'index.php';
+    if (!file_exists($index)) {
+        file_put_contents($index, "<?php\n// Silence is golden.\n");
+    }
+
+    $htaccess = trailingslashit($path) . '.htaccess';
+    if (!file_exists($htaccess)) {
+        $rules = "Options -Indexes\n<FilesMatch \"\\.(php|phtml|php3|php4|php5|phar)$\">\nRequire all denied\n</FilesMatch>\n";
+        file_put_contents($htaccess, $rules);
     }
 }
 
-// Helper function to get plugin upload directory
+function newsletter_manager_migrate_legacy_uploads($destination) {
+    if (get_option('newsletter_manager_uploads_migrated')) {
+        return;
+    }
+
+    $legacy = plugin_dir_path(__FILE__) . 'uploads';
+    $moved_all = true;
+
+    if (is_dir($legacy)) {
+        $entries = scandir($legacy);
+        if ($entries === false) {
+            return;
+        }
+
+        foreach ($entries as $entry) {
+            if ($entry === '.' || $entry === '..' || $entry === '.htaccess' || $entry === 'index.php') {
+                continue;
+            }
+
+            $from = $legacy . '/' . $entry;
+            $to = trailingslashit($destination) . basename($entry);
+            if (!is_file($from)) {
+                continue;
+            }
+            if (file_exists($to)) {
+                unlink($from);
+                continue;
+            }
+
+            if (!copy($from, $to) || !unlink($from)) {
+                $moved_all = false;
+            }
+        }
+    }
+
+    if ($moved_all) {
+        update_option('newsletter_manager_uploads_migrated', '1');
+    }
+}
+
 function newsletter_manager_get_upload_dir() {
+    $upload = wp_upload_dir();
+    $path = trailingslashit($upload['basedir']) . 'newsletter-manager';
+    $url = trailingslashit($upload['baseurl']) . 'newsletter-manager';
+
+    newsletter_manager_ensure_upload_dir($path);
+    newsletter_manager_migrate_legacy_uploads($path);
+
     return array(
-        'path' => plugin_dir_path(__FILE__) . 'uploads',
-        'url' => plugin_dir_url(__FILE__) . 'uploads'
+        'path' => $path,
+        'url' => $url
     );
+}
+
+function newsletter_manager_pdf_filename($file) {
+    if (empty($file['tmp_name']) || !isset($file['error']) || $file['error'] !== UPLOAD_ERR_OK) {
+        return new WP_Error('upload', 'File upload error.');
+    }
+
+    require_once ABSPATH . 'wp-admin/includes/file.php';
+    $checked = wp_check_filetype_and_ext($file['tmp_name'], $file['name'], array('pdf' => 'application/pdf'));
+    if (empty($checked['ext']) || $checked['ext'] !== 'pdf' || $checked['type'] !== 'application/pdf') {
+        return new WP_Error('type', 'Only PDF files can be uploaded.');
+    }
+
+    $original = !empty($checked['proper_filename']) ? $checked['proper_filename'] : $file['name'];
+    $filename = sanitize_file_name($original);
+    if (strtolower(pathinfo($filename, PATHINFO_EXTENSION)) !== 'pdf') {
+        return new WP_Error('type', 'Only PDF files can be uploaded.');
+    }
+
+    if (strlen($filename) > 255) {
+        $filename = substr(pathinfo($filename, PATHINFO_FILENAME), 0, 251) . '.pdf';
+    }
+
+    return $filename;
+}
+
+function newsletter_manager_store_pdf($file, $current_filename = '') {
+    $filename = newsletter_manager_pdf_filename($file);
+    if (is_wp_error($filename)) {
+        return $filename;
+    }
+
+    $upload_dir = newsletter_manager_get_upload_dir();
+    $destination = trailingslashit($upload_dir['path']) . $filename;
+    $current_filename = $current_filename ? basename($current_filename) : '';
+
+    if (file_exists($destination) && $filename !== $current_filename) {
+        return new WP_Error('exists', 'A file with this name already exists. Please rename the file and try again.');
+    }
+
+    if (!move_uploaded_file($file['tmp_name'], $destination)) {
+        return new WP_Error('move', 'Error uploading file.');
+    }
+
+    return $filename;
+}
+
+function newsletter_manager_rename_pdf($current_filename, $new_base) {
+    $current_filename = basename($current_filename);
+    $new_base = sanitize_file_name(wp_unslash($new_base));
+    $new_base = preg_replace('/\.pdf$/i', '', $new_base);
+
+    if ($new_base === '') {
+        return new WP_Error('name', 'Please enter a file name.');
+    }
+
+    $new_filename = $new_base . '.pdf';
+    if ($new_filename === $current_filename) {
+        return $current_filename;
+    }
+
+    $upload_dir = newsletter_manager_get_upload_dir();
+    $old_path = trailingslashit($upload_dir['path']) . $current_filename;
+    $new_path = trailingslashit($upload_dir['path']) . $new_filename;
+
+    if (file_exists($new_path)) {
+        return new WP_Error('exists', 'A file with this name already exists. Please choose a different name.');
+    }
+
+    if (!rename($old_path, $new_path)) {
+        return new WP_Error('rename', 'Error renaming file.');
+    }
+
+    return $new_filename;
+}
+
+function newsletter_manager_replace_or_rename($current_filename) {
+    $current_filename = basename($current_filename);
+
+    if (!empty($_FILES['newsletter_file']['name'])) {
+        $stored = newsletter_manager_store_pdf($_FILES['newsletter_file'], $current_filename);
+        if (is_wp_error($stored)) {
+            return $stored;
+        }
+
+        if ($stored !== $current_filename) {
+            $old_path = trailingslashit(newsletter_manager_get_upload_dir()['path']) . $current_filename;
+            if (is_file($old_path)) {
+                unlink($old_path);
+            }
+        }
+
+        return $stored;
+    }
+
+    if (!empty($_POST['new_filename'])) {
+        return newsletter_manager_rename_pdf($current_filename, $_POST['new_filename']);
+    }
+
+    return $current_filename;
+}
+
+function newsletter_manager_insert_entry($display_name, $file_name, $week, $term, $year) {
+    global $wpdb;
+
+    $year = intval($year);
+    $current_year = intval(date('Y'));
+    $is_archive = $year < $current_year;
+    $table_name = $wpdb->prefix . ($is_archive ? 'newsletter_manager_entries_archive' : 'newsletter_manager_entries');
+
+    $display_name = sanitize_text_field($display_name);
+    if (mb_strlen($display_name) > 255) {
+        $display_name = mb_substr($display_name, 0, 255);
+    }
+
+    $row = array(
+        'display_name' => $display_name,
+        'file_name' => $file_name,
+        'week' => intval($week),
+        'term' => intval($term),
+        'year' => $year,
+        'created_at' => current_time('mysql')
+    );
+    $format = array('%s', '%s', '%d', '%d', '%d', '%s');
+
+    if ($is_archive) {
+        $row['archived_at'] = current_time('mysql');
+        $format[] = '%s';
+    }
+
+    newsletter_manager_maybe_upgrade();
+
+    $result = $wpdb->insert($table_name, $row, $format);
+    if ($result === false) {
+        $detail = $wpdb->last_error ? ' ' . $wpdb->last_error : '';
+        return new WP_Error('db', 'Error saving newsletter to database.' . $detail);
+    }
+
+    return $is_archive ? 'archived' : 'current';
+}
+
+function newsletter_manager_delete_stored_file($file_name) {
+    $path = trailingslashit(newsletter_manager_get_upload_dir()['path']) . basename($file_name);
+    if (is_file($path)) {
+        unlink($path);
+    }
 }
 
 // Create the dashboard/main newsletters page
 function newsletter_manager_dashboard() {
-    if (!current_user_can('manage_options')) {
+    if (!current_user_can('upload_files')) {
         wp_die('You do not have sufficient permissions to access this page.');
     }
 
@@ -143,13 +385,8 @@ function newsletter_manager_dashboard() {
             $entry = $wpdb->get_row($wpdb->prepare("SELECT file_name FROM $table_name WHERE id = %d", $id));
             
             if ($entry) {
-                // Delete the file
-                $upload_dir = newsletter_manager_get_upload_dir();
-                $file_path = $upload_dir['path'] . '/' . $entry->file_name;
-                if (file_exists($file_path)) {
-                    unlink($file_path);
-                }
-                
+                newsletter_manager_delete_stored_file($entry->file_name);
+
                 // Delete the database entry
                 $wpdb->delete(
                     $table_name,
@@ -185,56 +422,21 @@ function newsletter_manager_dashboard() {
         );
         $update_format = array('%s', '%d', '%d', '%d');
 
-        $upload_dir = newsletter_manager_get_upload_dir();
-        
-        // Get current file information
         $current_entry = $wpdb->get_row($wpdb->prepare("SELECT file_name FROM $table_name WHERE id = %d", $id));
-        $old_file_path = $upload_dir['path'] . '/' . $current_entry->file_name;
-        $file_extension = pathinfo($current_entry->file_name, PATHINFO_EXTENSION);
-
-        // Handle file upload if a new file was provided (this takes precedence over renaming)
-        if (!empty($_FILES['newsletter_file']['name'])) {
-            $file = $_FILES['newsletter_file'];
-            
-            // Upload new file
-            $file_info = pathinfo($file['name']);
-            $new_filename = sanitize_file_name($file_info['filename'] . '.' . $file_info['extension']);
-            
-            if (move_uploaded_file($file['tmp_name'], $upload_dir['path'] . '/' . $new_filename)) {
-                // Delete old file
-                if (file_exists($old_file_path)) {
-                    unlink($old_file_path);
-                }
-                
-                // Update database with new filename
-                $update_data['file_name'] = $new_filename;
-                $update_format[] = '%s';
-            } else {
-                echo '<div class="notice notice-error is-dismissible"><p>Error uploading file.</p></div>';
-                return;
-            }
+        if (!$current_entry) {
+            echo '<div class="notice notice-error is-dismissible"><p>Newsletter not found.</p></div>';
+            return;
         }
-        // Handle file renaming if a new filename was provided and no file upload
-        else if (!empty($_POST['new_filename'])) {
-            $new_filename_base = sanitize_file_name($_POST['new_filename']);
-            $new_filename = $new_filename_base . '.' . $file_extension;
-            $new_file_path = $upload_dir['path'] . '/' . $new_filename;
-            
-            // Check if target filename already exists
-            if (file_exists($new_file_path) && $new_filename !== $current_entry->file_name) {
-                echo '<div class="notice notice-error is-dismissible"><p>A file with this name already exists. Please choose a different name.</p></div>';
-                return;
-            }
-            
-            // Rename the file
-            if (rename($old_file_path, $new_file_path)) {
-                // Update database with new filename
-                $update_data['file_name'] = $new_filename;
-                $update_format[] = '%s';
-            } else {
-                echo '<div class="notice notice-error is-dismissible"><p>Error renaming file.</p></div>';
-                return;
-            }
+
+        $new_filename = newsletter_manager_replace_or_rename($current_entry->file_name);
+        if (is_wp_error($new_filename)) {
+            echo '<div class="notice notice-error is-dismissible"><p>' . esc_html($new_filename->get_error_message()) . '</p></div>';
+            return;
+        }
+
+        if ($new_filename !== basename($current_entry->file_name)) {
+            $update_data['file_name'] = $new_filename;
+            $update_format[] = '%s';
         }
 
         // Update database
@@ -255,76 +457,35 @@ function newsletter_manager_dashboard() {
 
     // Handle form submission
     if (isset($_POST['add_newsletter'])) {
-        error_log('Newsletter form submitted');  // Debug log
-        
         if (!isset($_POST['add_newsletter_nonce']) || !wp_verify_nonce($_POST['add_newsletter_nonce'], 'add_newsletter_action')) {
-            error_log('Nonce verification failed');  // Debug log
             wp_die('Security check failed');
         }
 
-        error_log('File upload details: ' . print_r($_FILES, true));  // Debug log
-
-        if (!empty($_FILES['newsletter_file']['name'])) {
-            $upload_dir = newsletter_manager_get_upload_dir();
-            $file = $_FILES['newsletter_file'];
-            
-            if ($file['error'] === UPLOAD_ERR_OK) {
-                $file_info = pathinfo($file['name']);
-                $new_filename = sanitize_file_name($file_info['filename'] . '.' . $file_info['extension']);
-                
-                // Check if file already exists
-                if (file_exists($upload_dir['path'] . '/' . $new_filename)) {
-                    echo '<div class="notice notice-error is-dismissible"><p>A file with this name already exists. Please rename the file and try again.</p></div>';
-                    return;
-                }
-                
-                if (move_uploaded_file($file['tmp_name'], $upload_dir['path'] . '/' . $new_filename)) {
-                    // Get the year from the form
-                    $year = intval($_POST['year']);
-                    $current_year = intval(date('Y'));
-                    
-                    // Determine which table to use based on the year
-                    $target_table = ($year < $current_year) ? $wpdb->prefix . 'newsletter_manager_entries_archive' : $wpdb->prefix . 'newsletter_manager_entries';
-                    
-                    // Prepare the data for insertion
-                    $insert_data = array(
-                        'display_name' => sanitize_text_field($_POST['display_name']),
-                        'file_name' => $new_filename,
-                        'week' => intval($_POST['week']),
-                        'term' => intval($_POST['term']),
-                        'year' => $year,
-                        'created_at' => current_time('mysql')
-                    );
-                    
-                    // Add archived_at if it's going to the archive table
-                    if ($year < $current_year) {
-                        $insert_data['archived_at'] = current_time('mysql');
-                    }
-                    
-                    // Insert into the appropriate table
-                    $result = $wpdb->insert(
-                        $target_table,
-                        $insert_data,
-                        array('%s', '%s', '%d', '%d', '%d', '%s', '%s')
-                    );
-                    
-                    if ($result === false) {
-                        echo '<div class="notice notice-error is-dismissible"><p>Error saving newsletter to database.</p></div>';
-                    } else {
-                        $message = ($year < $current_year) ? 
-                            'Newsletter added and archived successfully!' : 
-                            'Newsletter added successfully!';
-                        echo '<div class="notice notice-success is-dismissible"><p>' . $message . '</p></div>';
-                    }
-                } else {
-                    echo '<div class="notice notice-error is-dismissible"><p>Error uploading file.</p></div>';
-                }
-            } else {
-                echo '<div class="notice notice-error is-dismissible"><p>File upload error: ' . $file['error'] . '</p></div>';
-            }
-        } else {
-            error_log('No file uploaded');  // Debug log
+        if (empty($_FILES['newsletter_file']['name'])) {
             echo '<div class="notice notice-error is-dismissible"><p>Please select a file to upload.</p></div>';
+        } else {
+            $new_filename = newsletter_manager_store_pdf($_FILES['newsletter_file']);
+            if (is_wp_error($new_filename)) {
+                echo '<div class="notice notice-error is-dismissible"><p>' . esc_html($new_filename->get_error_message()) . '</p></div>';
+            } else {
+                $saved = newsletter_manager_insert_entry(
+                    sanitize_text_field(wp_unslash($_POST['display_name'])),
+                    $new_filename,
+                    $_POST['week'],
+                    $_POST['term'],
+                    $_POST['year']
+                );
+
+                if (is_wp_error($saved)) {
+                    newsletter_manager_delete_stored_file($new_filename);
+                    echo '<div class="notice notice-error is-dismissible"><p>' . esc_html($saved->get_error_message()) . '</p></div>';
+                } else {
+                    $message = ($saved === 'archived')
+                        ? 'Newsletter added and archived successfully!'
+                        : 'Newsletter added successfully!';
+                    echo '<div class="notice notice-success is-dismissible"><p>' . esc_html($message) . '</p></div>';
+                }
+            }
         }
     }
 
@@ -334,20 +495,37 @@ function newsletter_manager_dashboard() {
             wp_die('Security check failed');
         }
 
-        $upload_dir = newsletter_manager_get_upload_dir();
-        $files = $_FILES['newsletter_files'];
+        if (empty($_FILES['newsletter_files']['name'][0])) {
+            echo '<div class="notice notice-error is-dismissible"><p>Please select at least one PDF to upload.</p></div>';
+            $files = array('name' => array());
+        } else {
+            $files = $_FILES['newsletter_files'];
+        }
         $success_count = 0;
+        $archived_count = 0;
         $error_count = 0;
 
         // Loop through each uploaded file
         for ($i = 0; $i < count($files['name']); $i++) {
             if ($files['error'][$i] === UPLOAD_ERR_OK) {
                 $file_name = $files['name'][$i];
-                $tmp_name = $files['tmp_name'][$i];
-                
+                $uploaded_file = array(
+                    'name' => $files['name'][$i],
+                    'type' => $files['type'][$i],
+                    'tmp_name' => $files['tmp_name'][$i],
+                    'error' => $files['error'][$i],
+                    'size' => $files['size'][$i]
+                );
+
+                $checked_name = newsletter_manager_pdf_filename($uploaded_file);
+                if (is_wp_error($checked_name)) {
+                    $error_count++;
+                    echo '<div class="notice notice-error is-dismissible"><p>' . esc_html($file_name) . ': ' . esc_html($checked_name->get_error_message()) . '</p></div>';
+                    continue;
+                }
+
                 // Extract information from filename
-                $file_info = pathinfo($file_name);
-                $name_without_ext = $file_info['filename'];
+                $name_without_ext = pathinfo($checked_name, PATHINFO_FILENAME);
                 
                 // Try to extract term, week, and year from filename
                 $term = '';
@@ -385,49 +563,30 @@ function newsletter_manager_dashboard() {
                     continue;
                 }
                 
-                // Create new filename (keep original name)
-                $new_filename = sanitize_file_name($file_info['filename'] . '.' . $file_info['extension']);
-                
-                // Check if file already exists
-                if (file_exists($upload_dir['path'] . '/' . $new_filename)) {
+                $new_filename = newsletter_manager_store_pdf($uploaded_file);
+                if (is_wp_error($new_filename)) {
                     $error_count++;
-                    echo '<div class="notice notice-error is-dismissible"><p>File ' . esc_html($new_filename) . ' already exists.</p></div>';
+                    echo '<div class="notice notice-error is-dismissible"><p>' . esc_html($new_filename->get_error_message()) . '</p></div>';
                     continue;
                 }
-                
-                // Move file to uploads directory
-                if (move_uploaded_file($tmp_name, $upload_dir['path'] . '/' . $new_filename)) {
-                    // Format display name according to template
-                    $display_name_format = get_option('newsletter_manager_display_name_format', 'Week [Wk], Term [Tm] [Yr] - [Name]');
-                    $display_name = str_replace(
-                        ['[Wk]', '[Tm]', '[Yr]', '[Name]'],
-                        [$week, $term, $year, $name_without_ext],
-                        $display_name_format
-                    );
-                    
-                    // Insert into database
-                    $result = $wpdb->insert(
-                        $table_name,
-                        array(
-                            'display_name' => $display_name,
-                            'file_name' => $new_filename,
-                            'week' => intval($week),
-                            'term' => intval($term),
-                            'year' => intval($year),
-                            'created_at' => current_time('mysql')
-                        ),
-                        array('%s', '%s', '%d', '%d', '%d', '%s')
-                    );
-                    
-                    if ($result) {
-                        $success_count++;
-                    } else {
-                        $error_count++;
-                        echo '<div class="notice notice-error is-dismissible"><p>Database error for file ' . esc_html($file_name) . '</p></div>';
-                    }
-                } else {
+
+                $display_name_format = get_option('newsletter_manager_display_name_format', 'Week [Wk], Term [Tm] [Yr] - [Name]');
+                $display_name = str_replace(
+                    ['[Wk]', '[Tm]', '[Yr]', '[Name]'],
+                    [$week, $term, $year, $name_without_ext],
+                    $display_name_format
+                );
+
+                $saved = newsletter_manager_insert_entry($display_name, $new_filename, $week, $term, $year);
+                if (is_wp_error($saved)) {
+                    newsletter_manager_delete_stored_file($new_filename);
                     $error_count++;
-                    echo '<div class="notice notice-error is-dismissible"><p>Error moving file ' . esc_html($file_name) . '</p></div>';
+                    echo '<div class="notice notice-error is-dismissible"><p>Database error for file ' . esc_html($file_name) . '</p></div>';
+                } else {
+                    $success_count++;
+                    if ($saved === 'archived') {
+                        $archived_count++;
+                    }
                 }
             } else {
                 $error_count++;
@@ -437,10 +596,14 @@ function newsletter_manager_dashboard() {
         
         // Show summary
         if ($success_count > 0) {
-            echo '<div class="notice notice-success is-dismissible"><p>Successfully uploaded ' . $success_count . ' file(s).</p></div>';
+            $summary = 'Successfully uploaded ' . $success_count . ' file(s).';
+            if ($archived_count > 0) {
+                $summary .= ' ' . $archived_count . ' from previous years went to the archive.';
+            }
+            echo '<div class="notice notice-success is-dismissible"><p>' . esc_html($summary) . '</p></div>';
         }
         if ($error_count > 0) {
-            echo '<div class="notice notice-error is-dismissible"><p>Failed to upload ' . $error_count . ' file(s).</p></div>';
+            echo '<div class="notice notice-error is-dismissible"><p>Failed to upload ' . esc_html($error_count) . ' file(s).</p></div>';
         }
     }
 
@@ -537,7 +700,7 @@ function newsletter_manager_dashboard() {
                                    name="newsletter_files[]" 
                                    multiple 
                                    accept=".pdf">
-                            <p class="description">Select multiple PDF files to upload. The term, year, and week will be extracted from the filenames.</p>
+                            <p class="description">Select multiple PDF files to upload. The term, year, and week are read from the filenames. Files from previous years go straight to the archive.</p>
                         </td>
                     </tr>
                 </table>
@@ -809,6 +972,19 @@ function newsletter_manager_dashboard() {
     <?php
 }
 
+function newsletter_manager_format_year_counts($counts) {
+    if (empty($counts)) {
+        return 'none';
+    }
+
+    $parts = array();
+    foreach ($counts as $count) {
+        $parts[] = intval($count->year) . ': ' . intval($count->total);
+    }
+
+    return implode(', ', $parts);
+}
+
 // Create the settings page content
 function newsletter_manager_settings_page() {
     if (!current_user_can('manage_options')) {
@@ -819,80 +995,94 @@ function newsletter_manager_settings_page() {
     $table_name = $wpdb->prefix . 'newsletter_manager_entries';
     $archive_table_name = $wpdb->prefix . 'newsletter_manager_entries_archive';
     
-    // Debug force archive (add this at the top)
-    if (isset($_POST['debug_archive'])) {
-        echo '<div style="background: #f0f0f0; padding: 15px; border: 1px solid #ccc; margin: 20px 0;">';
-        echo '<h3>🔍 Archive Debug Information</h3>';
-        
-        // 1. Show current entries to diagnose
-        $entries = $wpdb->get_results("SELECT * FROM $table_name WHERE year = 2024");
-        echo '<p>Found ' . count($entries) . ' entries from 2024</p>';
-        
-        if (count($entries) > 0) {
-            echo '<table style="width:100%; border-collapse: collapse; margin-bottom: 20px;">';
-            echo '<tr style="background:#eee;"><th>ID</th><th>Display Name</th><th>File Name</th><th>Week</th><th>Term</th><th>Year</th><th>Created</th></tr>';
-            
-            foreach ($entries as $entry) {
-                echo '<tr style="border-bottom:1px solid #ddd;">';
-                echo '<td>' . $entry->id . '</td>';
-                echo '<td>' . $entry->display_name . '</td>';
-                echo '<td>' . $entry->file_name . '</td>';
-                echo '<td>' . $entry->week . '</td>';
-                echo '<td>' . $entry->term . '</td>';
-                echo '<td>' . $entry->year . ' (' . gettype($entry->year) . ')</td>';
-                echo '<td>' . $entry->created_at . '</td>';
-                echo '</tr>';
-            }
-            echo '</table>';
-            
-            // 2. Try to archive the first entry directly
-            $entry = $entries[0];
-            echo '<h4>Attempting to archive entry ID: ' . $entry->id . '</h4>';
-            
-            // Insert into archive table directly
-            $result = $wpdb->insert(
-                $archive_table_name,
-                array(
-                    'display_name' => $entry->display_name,
-                    'file_name' => $entry->file_name,
-                    'week' => intval($entry->week),
-                    'term' => intval($entry->term),
-                    'year' => intval($entry->year),
-                    'created_at' => $entry->created_at,
-                    'archived_at' => current_time('mysql')
-                ),
-                array('%s', '%s', '%d', '%d', '%d', '%s', '%s')
-            );
-            
-            if ($result === false) {
-                echo '<p style="color:red;">❌ Failed to insert into archive table!</p>';
-                echo '<p>Error: ' . $wpdb->last_error . '</p>';
-            } else {
-                echo '<p style="color:green;">✓ Successfully inserted into archive table</p>';
-                
-                // Delete from main table
-                $delete_result = $wpdb->delete(
-                    $table_name,
-                    array('id' => $entry->id),
-                    array('%d')
-                );
-                
-                if ($delete_result === false) {
-                    echo '<p style="color:red;">❌ Failed to delete from main table!</p>';
-                    echo '<p>Error: ' . $wpdb->last_error . '</p>';
-                } else {
-                    echo '<p style="color:green;">✓ Successfully deleted from main table</p>';
-                    echo '<p>Entry has been archived successfully!</p>';
+    $settings_notice = '';
+    $diagnostics_html = '';
+
+    if (isset($_POST['save_admin_settings'])) {
+        if (!isset($_POST['admin_settings_nonce']) || !wp_verify_nonce($_POST['admin_settings_nonce'], 'admin_settings_action')) {
+            wp_die('Security check failed');
+        }
+
+        if (isset($_POST['display_name_format'])) {
+            update_option('newsletter_manager_display_name_format', sanitize_text_field(wp_unslash($_POST['display_name_format'])));
+        }
+
+        $auto_archive = isset($_POST['auto_archive_enabled']) ? '1' : '0';
+        update_option('newsletter_manager_auto_archive', $auto_archive);
+        $settings_notice = '<div class="notice notice-success is-dismissible"><p>Settings saved successfully!</p></div>';
+    }
+
+    if (isset($_POST['clear_database'])) {
+        if (!isset($_POST['clear_database_nonce']) || !wp_verify_nonce($_POST['clear_database_nonce'], 'clear_database_action')) {
+            wp_die('Security check failed');
+        }
+
+        foreach (array($table_name, $archive_table_name) as $clear_table) {
+            $file_names = $wpdb->get_col("SELECT file_name FROM $clear_table");
+            if ($file_names) {
+                foreach ($file_names as $file_name) {
+                    newsletter_manager_delete_stored_file($file_name);
                 }
             }
+            $wpdb->query("DELETE FROM $clear_table");
         }
-        
-        echo '</div>';
+
+        $settings_notice = '<div class="notice notice-success is-dismissible"><p>All current and archived newsletters have been deleted.</p></div>';
+    }
+
+    if (isset($_POST['archive_old_entries'])) {
+        if (!isset($_POST['archive_nonce']) || !wp_verify_nonce($_POST['archive_nonce'], 'archive_entries_action')) {
+            wp_die('Security check failed');
+        }
+
+        $archived_count = newsletter_manager_process_archiving();
+        if ($archived_count > 0) {
+            $settings_notice = '<div class="notice notice-success is-dismissible"><p>' . esc_html($archived_count) . ' newsletters have been moved to the archive.</p></div>';
+        } else {
+            $settings_notice = '<div class="notice notice-info is-dismissible"><p>No newsletters from previous years found to archive.</p></div>';
+        }
+    }
+
+    if (isset($_POST['archive_specific_year'])) {
+        if (!isset($_POST['archive_specific_year_nonce']) || !wp_verify_nonce($_POST['archive_specific_year_nonce'], 'archive_specific_year_action')) {
+            wp_die('Security check failed');
+        }
+
+        $year_to_archive = isset($_POST['year_to_archive']) ? intval($_POST['year_to_archive']) : 0;
+        if ($year_to_archive > 0) {
+            $archived_count = newsletter_manager_archive_specific_year($year_to_archive);
+            if ($archived_count > 0) {
+                $settings_notice = '<div class="notice notice-success is-dismissible"><p>' . esc_html($archived_count) . ' newsletters from ' . esc_html($year_to_archive) . ' have been moved to the archive.</p></div>';
+            } else {
+                $settings_notice = '<div class="notice notice-info is-dismissible"><p>No newsletters found from ' . esc_html($year_to_archive) . ' to archive.</p></div>';
+            }
+        }
+    }
+
+    if (isset($_POST['debug_archive'])) {
+        if (!isset($_POST['debug_archive_nonce']) || !wp_verify_nonce($_POST['debug_archive_nonce'], 'debug_archive_action')) {
+            wp_die('Security check failed');
+        }
+
+        $upload_dir = newsletter_manager_get_upload_dir();
+        $next_archive = wp_next_scheduled('newsletter_manager_daily_archive_check');
+        $active_counts = $wpdb->get_results("SELECT year, COUNT(*) AS total FROM $table_name GROUP BY year ORDER BY year DESC");
+        $archive_counts = $wpdb->get_results("SELECT year, COUNT(*) AS total FROM $archive_table_name GROUP BY year ORDER BY year DESC");
+
+        $diagnostics_html = '<div class="notice notice-info"><p><strong>Archive diagnostics.</strong> This report does not move or delete newsletters.</p>';
+        $diagnostics_html .= '<p>Auto archive: ' . esc_html(get_option('newsletter_manager_auto_archive', '0') === '1' ? 'on' : 'off') . '</p>';
+        $diagnostics_html .= '<p>Next automatic check: ' . esc_html($next_archive ? date_i18n('Y-m-d H:i', $next_archive) : 'not scheduled') . '</p>';
+        $diagnostics_html .= '<p>Upload folder writable: ' . esc_html(is_writable($upload_dir['path']) ? 'yes' : 'no') . '</p>';
+        $diagnostics_html .= '<p>Current newsletters: ' . esc_html(newsletter_manager_format_year_counts($active_counts)) . '</p>';
+        $diagnostics_html .= '<p>Archived newsletters: ' . esc_html(newsletter_manager_format_year_counts($archive_counts)) . '</p>';
+        $diagnostics_html .= '</div>';
     }
     
     ?>
     <div class="wrap">
         <h1><?php echo esc_html(get_admin_page_title()); ?></h1>
+        <?php echo $settings_notice; ?>
+        <?php echo $diagnostics_html; ?>
         
         <!-- Admin Settings -->
         <div style="margin-top: 20px; padding: 20px; background: #f8f9fa; border: 1px solid #ddd;">
@@ -990,9 +1180,9 @@ function newsletter_manager_settings_page() {
             <!-- Clear Database Section -->
             <div style="margin-top: 30px;">
                 <h3>Database Management</h3>
-                <form method="post" action="" onsubmit="return confirm('WARNING: This will delete all entries. Are you sure you want to proceed?');">
+                <form method="post" action="" onsubmit="return confirm('WARNING: This will delete every current and archived newsletter, including the PDF files. Are you sure you want to proceed?');">
                     <?php wp_nonce_field('clear_database_action', 'clear_database_nonce'); ?>
-                    <p class="description">Warning: This action cannot be undone.</p>
+                    <p class="description">This deletes every current and archived newsletter and the PDF files stored for them. It cannot be undone.</p>
                     <p class="submit">
                         <input type="submit" name="clear_database" class="button button-link-delete" value="Clear Database">
                     </p>
@@ -1030,7 +1220,7 @@ print_r($archived_entries);
                 <form method="post" action="">
                     <?php wp_nonce_field('debug_archive_action', 'debug_archive_nonce'); ?>
                     <p class="description">
-                        <strong>Warning:</strong> This is a diagnostic tool to help understand why archive operations aren't working.
+                        Shows whether auto archive is on, when the next check runs, and how many newsletters are stored for each year. It does not move or delete anything.
                     </p>
                     <p class="submit">
                         <input type="submit" 
@@ -1043,60 +1233,6 @@ print_r($archived_entries);
         </div>
     </div>
     <?php
-
-    // Handle admin settings form submission
-    if (isset($_POST['save_admin_settings'])) {
-        if (!isset($_POST['admin_settings_nonce']) || !wp_verify_nonce($_POST['admin_settings_nonce'], 'admin_settings_action')) {
-            wp_die('Security check failed');
-        }
-        
-        // Save display name format
-        if (isset($_POST['display_name_format'])) {
-            update_option('newsletter_manager_display_name_format', sanitize_text_field($_POST['display_name_format']));
-        }
-        
-        // Save auto archive setting
-        $auto_archive = isset($_POST['auto_archive_enabled']) ? '1' : '0';
-        update_option('newsletter_manager_auto_archive', $auto_archive);
-        
-        echo '<div class="notice notice-success is-dismissible"><p>Settings saved successfully!</p></div>';
-    }
-
-    // Handle archive old entries
-    if (isset($_POST['archive_old_entries'])) {
-        if (!isset($_POST['archive_nonce']) || !wp_verify_nonce($_POST['archive_nonce'], 'archive_entries_action')) {
-            wp_die('Security check failed');
-        }
-        
-        // Call the auto archive function to process the archiving
-        $archived_count = newsletter_manager_process_archiving();
-        
-        if ($archived_count > 0) {
-            echo '<div class="notice notice-success is-dismissible"><p>' . $archived_count . ' newsletters have been moved to the archive.</p></div>';
-        } else {
-            echo '<div class="notice notice-info is-dismissible"><p>No newsletters from previous years found to archive.</p></div>';
-        }
-    }
-
-    // Handle archive specific year
-    if (isset($_POST['archive_specific_year'])) {
-        if (!isset($_POST['archive_specific_year_nonce']) || 
-            !wp_verify_nonce($_POST['archive_specific_year_nonce'], 'archive_specific_year_action')) {
-            wp_die('Security check failed');
-        }
-        
-        $year_to_archive = isset($_POST['year_to_archive']) ? intval($_POST['year_to_archive']) : 0;
-        
-        if ($year_to_archive > 0) {
-            $archived_count = newsletter_manager_archive_specific_year($year_to_archive);
-            
-            if ($archived_count > 0) {
-                echo '<div class="notice notice-success is-dismissible"><p>' . $archived_count . ' newsletters from ' . $year_to_archive . ' have been moved to the archive.</p></div>';
-            } else {
-                echo '<div class="notice notice-info is-dismissible"><p>No newsletters found from ' . $year_to_archive . ' to archive.</p></div>';
-            }
-        }
-    }
 }
 
 // Initialize plugin
@@ -1145,7 +1281,7 @@ function newsletter_manager_list_shortcode($atts) {
     if (!empty($entries)) {
         $output .= '<ul style="list-style: none; padding-left: 0;">';
         foreach ($entries as $entry) {
-            $file_url = $upload_dir['url'] . '/' . $entry->file_name;
+            $file_url = trailingslashit($upload_dir['url']) . basename($entry->file_name);
             $output .= sprintf(
                 '<li style="margin-bottom: 10px;"><a href="%s" target="_blank">%s</a></li>',
                 esc_url($file_url),
@@ -1212,7 +1348,7 @@ function newsletter_manager_latest_shortcode($atts) {
     if (!empty($entries)) {
         $output .= '<ul style="list-style: none; padding-left: 0;">';
         foreach ($entries as $entry) {
-            $file_url = $upload_dir['url'] . '/' . $entry->file_name;
+            $file_url = trailingslashit($upload_dir['url']) . basename($entry->file_name);
             $output .= sprintf(
                 '<li style="margin-bottom: 10px;"><a href="%s" target="_blank">%s</a></li>',
                 esc_url($file_url),
@@ -1314,7 +1450,7 @@ function newsletter_manager_archive_shortcode($atts) {
                 });
                 
                 foreach ($term_entries as $entry) {
-                    $file_url = $upload_dir['url'] . '/' . $entry->file_name;
+                    $file_url = trailingslashit($upload_dir['url']) . basename($entry->file_name);
                     $output .= sprintf(
                         '<li><a href="%s" target="_blank">%s</a></li>',
                         esc_url($file_url),
@@ -1337,7 +1473,7 @@ function newsletter_manager_archive_shortcode($atts) {
 
 // Create the archive page content
 function newsletter_manager_archive_page() {
-    if (!current_user_can('manage_options')) {
+    if (!current_user_can('upload_files')) {
         wp_die('You do not have sufficient permissions to access this page.');
     }
 
@@ -1352,13 +1488,8 @@ function newsletter_manager_archive_page() {
             $entry = $wpdb->get_row($wpdb->prepare("SELECT file_name FROM $archive_table_name WHERE id = %d", $id));
             
             if ($entry) {
-                // Delete the file
-                $upload_dir = newsletter_manager_get_upload_dir();
-                $file_path = $upload_dir['path'] . '/' . $entry->file_name;
-                if (file_exists($file_path)) {
-                    unlink($file_path);
-                }
-                
+                newsletter_manager_delete_stored_file($entry->file_name);
+
                 // Delete the database entry
                 $wpdb->delete(
                     $archive_table_name,
@@ -1394,56 +1525,21 @@ function newsletter_manager_archive_page() {
         );
         $update_format = array('%s', '%d', '%d', '%d');
 
-        $upload_dir = newsletter_manager_get_upload_dir();
-        
-        // Get current file information
         $current_entry = $wpdb->get_row($wpdb->prepare("SELECT file_name FROM $archive_table_name WHERE id = %d", $id));
-        $old_file_path = $upload_dir['path'] . '/' . $current_entry->file_name;
-        $file_extension = pathinfo($current_entry->file_name, PATHINFO_EXTENSION);
-
-        // Handle file upload if a new file was provided (this takes precedence over renaming)
-        if (!empty($_FILES['newsletter_file']['name'])) {
-            $file = $_FILES['newsletter_file'];
-            
-            // Upload new file
-            $file_info = pathinfo($file['name']);
-            $new_filename = sanitize_file_name($file_info['filename'] . '.' . $file_info['extension']);
-            
-            if (move_uploaded_file($file['tmp_name'], $upload_dir['path'] . '/' . $new_filename)) {
-                // Delete old file
-                if (file_exists($old_file_path)) {
-                    unlink($old_file_path);
-                }
-                
-                // Update database with new filename
-                $update_data['file_name'] = $new_filename;
-                $update_format[] = '%s';
-            } else {
-                echo '<div class="notice notice-error is-dismissible"><p>Error uploading file.</p></div>';
-                return;
-            }
+        if (!$current_entry) {
+            echo '<div class="notice notice-error is-dismissible"><p>Archived newsletter not found.</p></div>';
+            return;
         }
-        // Handle file renaming if a new filename was provided and no file upload
-        else if (!empty($_POST['new_filename'])) {
-            $new_filename_base = sanitize_file_name($_POST['new_filename']);
-            $new_filename = $new_filename_base . '.' . $file_extension;
-            $new_file_path = $upload_dir['path'] . '/' . $new_filename;
-            
-            // Check if target filename already exists
-            if (file_exists($new_file_path) && $new_filename !== $current_entry->file_name) {
-                echo '<div class="notice notice-error is-dismissible"><p>A file with this name already exists. Please choose a different name.</p></div>';
-                return;
-            }
-            
-            // Rename the file
-            if (rename($old_file_path, $new_file_path)) {
-                // Update database with new filename
-                $update_data['file_name'] = $new_filename;
-                $update_format[] = '%s';
-            } else {
-                echo '<div class="notice notice-error is-dismissible"><p>Error renaming file.</p></div>';
-                return;
-            }
+
+        $new_filename = newsletter_manager_replace_or_rename($current_entry->file_name);
+        if (is_wp_error($new_filename)) {
+            echo '<div class="notice notice-error is-dismissible"><p>' . esc_html($new_filename->get_error_message()) . '</p></div>';
+            return;
+        }
+
+        if ($new_filename !== basename($current_entry->file_name)) {
+            $update_data['file_name'] = $new_filename;
+            $update_format[] = '%s';
         }
 
         // Update database
