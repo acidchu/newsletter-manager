@@ -1,8 +1,8 @@
 <?php
 /*
 Plugin Name: Newsletter Manager
-Description: Upload school newsletter PDFs and display them by week, term, and year.
-Version: 2.3
+Description: Upload school newsletter PDFs, or link to digital newsletters, and display them by week, term, and year.
+Version: 2.4
 Author: Bevan matsacos
 */
 
@@ -69,6 +69,7 @@ function newsletter_manager_create_table() {
         id mediumint(9) NOT NULL AUTO_INCREMENT,
         display_name varchar(255) NOT NULL,
         file_name varchar(255) NOT NULL,
+        link_url varchar(2048) NOT NULL DEFAULT '',
         week smallint(5) NOT NULL,
         term tinyint(3) NOT NULL,
         year smallint(5) NOT NULL DEFAULT 0,
@@ -80,6 +81,7 @@ function newsletter_manager_create_table() {
         id mediumint(9) NOT NULL AUTO_INCREMENT,
         display_name varchar(255) NOT NULL,
         file_name varchar(255) NOT NULL,
+        link_url varchar(2048) NOT NULL DEFAULT '',
         week smallint(5) NOT NULL,
         term tinyint(3) NOT NULL,
         year smallint(5) NOT NULL DEFAULT 0,
@@ -95,6 +97,8 @@ function newsletter_manager_create_table() {
     newsletter_manager_ensure_column($table_name, 'year', 'smallint(5) NOT NULL DEFAULT 0');
     newsletter_manager_ensure_column($archive_table_name, 'year', 'smallint(5) NOT NULL DEFAULT 0');
     newsletter_manager_ensure_column($archive_table_name, 'archived_at', 'datetime DEFAULT NULL');
+    newsletter_manager_ensure_column($table_name, 'link_url', "varchar(2048) NOT NULL DEFAULT ''");
+    newsletter_manager_ensure_column($archive_table_name, 'link_url', "varchar(2048) NOT NULL DEFAULT ''");
     newsletter_manager_widen_name_column($table_name, 'display_name');
     newsletter_manager_widen_name_column($table_name, 'file_name');
     newsletter_manager_widen_name_column($archive_table_name, 'display_name');
@@ -128,7 +132,7 @@ function newsletter_manager_ensure_column($table_name, $column_name, $definition
 }
 
 function newsletter_manager_maybe_upgrade() {
-    if (get_option('newsletter_manager_db_version') === '3') {
+    if (get_option('newsletter_manager_db_version') === '4') {
         return;
     }
 
@@ -136,9 +140,13 @@ function newsletter_manager_maybe_upgrade() {
 
     global $wpdb;
     $table_name = $wpdb->prefix . 'newsletter_manager_entries';
+    $archive_table_name = $wpdb->prefix . 'newsletter_manager_entries_archive';
     $info = $wpdb->get_row($wpdb->prepare("SHOW COLUMNS FROM `$table_name` LIKE %s", 'display_name'));
-    if ($info && preg_match('/varchar\((\d+)\)/i', $info->Type, $matches) && intval($matches[1]) >= 255) {
-        update_option('newsletter_manager_db_version', '3');
+    $widened = $info && preg_match('/varchar\((\d+)\)/i', $info->Type, $matches) && intval($matches[1]) >= 255;
+    $has_links = $wpdb->get_var($wpdb->prepare("SHOW COLUMNS FROM `$table_name` LIKE %s", 'link_url')) === 'link_url'
+        && $wpdb->get_var($wpdb->prepare("SHOW COLUMNS FROM `$archive_table_name` LIKE %s", 'link_url')) === 'link_url';
+    if ($widened && $has_links) {
+        update_option('newsletter_manager_db_version', '4');
     }
 }
 add_action('admin_init', 'newsletter_manager_maybe_upgrade');
@@ -322,7 +330,7 @@ function newsletter_manager_replace_or_rename($current_filename) {
     return $current_filename;
 }
 
-function newsletter_manager_insert_entry($display_name, $file_name, $week, $term, $year) {
+function newsletter_manager_insert_entry($display_name, $file_name, $week, $term, $year, $link_url = '') {
     global $wpdb;
 
     $year = intval($year);
@@ -338,12 +346,13 @@ function newsletter_manager_insert_entry($display_name, $file_name, $week, $term
     $row = array(
         'display_name' => $display_name,
         'file_name' => $file_name,
+        'link_url' => $link_url,
         'week' => intval($week),
         'term' => intval($term),
         'year' => $year,
         'created_at' => current_time('mysql')
     );
-    $format = array('%s', '%s', '%d', '%d', '%d', '%s');
+    $format = array('%s', '%s', '%s', '%d', '%d', '%d', '%s');
 
     if ($is_archive) {
         $row['archived_at'] = current_time('mysql');
@@ -362,11 +371,123 @@ function newsletter_manager_insert_entry($display_name, $file_name, $week, $term
 }
 
 function newsletter_manager_delete_stored_file($file_name) {
+    if ((string) $file_name === '') {
+        return; // Digital newsletters have no stored file
+    }
     $path = trailingslashit(newsletter_manager_get_upload_dir()['path']) . basename($file_name);
     if (is_file($path)) {
         unlink($path);
     }
 }
+
+// Returns a clean http(s) URL, or '' if the value is not one.
+function newsletter_manager_clean_url($raw) {
+    $url = esc_url_raw(trim((string) $raw), array('http', 'https'));
+    if ($url === '' || !wp_http_validate_url($url)) {
+        return '';
+    }
+    return $url;
+}
+
+// A digital newsletter links out; a PDF links to the stored file.
+function newsletter_manager_entry_url($entry, $upload_dir = null) {
+    if (!empty($entry->link_url)) {
+        return $entry->link_url;
+    }
+    if ($upload_dir === null) {
+        $upload_dir = newsletter_manager_get_upload_dir();
+    }
+    return trailingslashit($upload_dir['url']) . basename($entry->file_name);
+}
+
+function newsletter_manager_link_exists($url, $exclude_table = '', $exclude_id = 0) {
+    global $wpdb;
+    foreach (array('newsletter_manager_entries', 'newsletter_manager_entries_archive') as $suffix) {
+        $table = $wpdb->prefix . $suffix;
+        $id = $wpdb->get_var($wpdb->prepare("SELECT id FROM $table WHERE link_url = %s LIMIT 1", $url));
+        if ($id && !($table === $exclude_table && intval($id) === intval($exclude_id))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Reads the title and publish date from a digital newsletter page (Naavi/iNewsletter,
+// or any page with og:title / <title>) so the add form can be pre-filled.
+// Some hosts only send a generic page shell; then the issue name in the link is used.
+function newsletter_manager_parse_link_meta($html, $url = '') {
+    $html = substr((string) $html, 0, 2000000);
+    $full_title = '';
+
+    if (preg_match('/<meta[^>]+property=["\']og:title["\'][^>]*content=["\']([^"\']*)["\']/i', $html, $m)
+        || preg_match('/<meta[^>]+content=["\']([^"\']*)["\'][^>]*property=["\']og:title["\']/i', $html, $m)
+        || preg_match('/<title[^>]*>([^<]*)<\/title>/i', $html, $m)) {
+        $full_title = trim(html_entity_decode($m[1], ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+    }
+
+    // "Strathfieldsaye Primary School - Issue 14" -> "Issue 14"
+    $title = $full_title;
+    $pos = strrpos($full_title, ' - ');
+    if ($pos !== false) {
+        $title = trim(substr($full_title, $pos + 3));
+    }
+
+    // Generic title (e.g. just "Naavi"): use the issue name from a Naavi-style link,
+    // .../i/<id>/issue-14/page/cover -> "Issue 14"
+    if ($pos === false && $url !== '' && preg_match('#/i/[^/]+/([a-z0-9-]+)#i', (string) wp_parse_url($url, PHP_URL_PATH), $m)) {
+        $title = ucwords(str_replace('-', ' ', $m[1]));
+        $full_title = $title;
+    }
+
+    $date = '';
+    $year = '';
+    if (preg_match('/"published_at"\s*:\s*"([^"]+)"/', $html, $m)
+        || preg_match('/<meta[^>]+property=["\']article:published_time["\'][^>]*content=["\']([^"\']+)["\']/i', $html, $m)) {
+        $timestamp = strtotime($m[1]);
+        if ($timestamp) {
+            // Site timezone: a Naavi issue published 16 Nov UTC is 17 Nov in Victoria.
+            $date = wp_date('j M Y', $timestamp);
+            $year = wp_date('Y', $timestamp);
+        }
+    }
+
+    return array(
+        'title' => sanitize_text_field($title),
+        'full_title' => sanitize_text_field($full_title),
+        'date' => $date,
+        'year' => $year,
+    );
+}
+
+function newsletter_manager_fetch_link_meta() {
+    if (!current_user_can('upload_files')) {
+        wp_send_json_error('You do not have permission to do this.', 403);
+    }
+    if (!check_ajax_referer('newsletter_manager_fetch_link', 'nonce', false)) {
+        wp_send_json_error('Security check failed. Reload the page and try again.', 403);
+    }
+
+    $url = newsletter_manager_clean_url(isset($_POST['url']) ? wp_unslash($_POST['url']) : '');
+    if ($url === '') {
+        wp_send_json_error('Enter a full web address starting with https://');
+    }
+
+    $response = wp_safe_remote_get($url, array(
+        'timeout' => 10,
+        'redirection' => 3,
+        'user-agent' => 'NewsletterManager/2.4 (WordPress plugin; reads newsletter title and date)',
+    ));
+    if (is_wp_error($response)) {
+        wp_send_json_error('Could not open that page: ' . $response->get_error_message());
+    }
+    $code = wp_remote_retrieve_response_code($response);
+    if ($code !== 200) {
+        wp_send_json_error('That page returned an error (HTTP ' . intval($code) . ').');
+    }
+
+    wp_send_json_success(newsletter_manager_parse_link_meta(wp_remote_retrieve_body($response), $url));
+}
+add_action('wp_ajax_newsletter_manager_fetch_link_meta', 'newsletter_manager_fetch_link_meta');
 
 // Create the dashboard/main newsletters page
 function newsletter_manager_dashboard() {
@@ -409,7 +530,7 @@ function newsletter_manager_dashboard() {
         }
 
         $id = intval($_POST['entry_id']);
-        $display_name = sanitize_text_field($_POST['display_name']);
+        $display_name = sanitize_text_field(wp_unslash($_POST['display_name']));
         $week = intval($_POST['week']);
         $term = intval($_POST['term']);
         $year = intval($_POST['year']);
@@ -422,21 +543,36 @@ function newsletter_manager_dashboard() {
         );
         $update_format = array('%s', '%d', '%d', '%d');
 
-        $current_entry = $wpdb->get_row($wpdb->prepare("SELECT file_name FROM $table_name WHERE id = %d", $id));
+        $current_entry = $wpdb->get_row($wpdb->prepare("SELECT file_name, link_url FROM $table_name WHERE id = %d", $id));
         if (!$current_entry) {
             echo '<div class="notice notice-error is-dismissible"><p>Newsletter not found.</p></div>';
             return;
         }
 
-        $new_filename = newsletter_manager_replace_or_rename($current_entry->file_name);
-        if (is_wp_error($new_filename)) {
-            echo '<div class="notice notice-error is-dismissible"><p>' . esc_html($new_filename->get_error_message()) . '</p></div>';
-            return;
-        }
-
-        if ($new_filename !== basename($current_entry->file_name)) {
-            $update_data['file_name'] = $new_filename;
+        if (!empty($current_entry->link_url)) {
+            // Digital newsletter: the link can be changed, there is no file
+            $new_link = newsletter_manager_clean_url(isset($_POST['link_url']) ? wp_unslash($_POST['link_url']) : '');
+            if ($new_link === '') {
+                echo '<div class="notice notice-error is-dismissible"><p>Enter a full web address starting with https://</p></div>';
+                return;
+            }
+            if ($new_link !== $current_entry->link_url && newsletter_manager_link_exists($new_link, $table_name, $id)) {
+                echo '<div class="notice notice-error is-dismissible"><p>That newsletter link has already been added.</p></div>';
+                return;
+            }
+            $update_data['link_url'] = $new_link;
             $update_format[] = '%s';
+        } else {
+            $new_filename = newsletter_manager_replace_or_rename($current_entry->file_name);
+            if (is_wp_error($new_filename)) {
+                echo '<div class="notice notice-error is-dismissible"><p>' . esc_html($new_filename->get_error_message()) . '</p></div>';
+                return;
+            }
+
+            if ($new_filename !== basename($current_entry->file_name)) {
+                $update_data['file_name'] = $new_filename;
+                $update_format[] = '%s';
+            }
         }
 
         // Update database
@@ -485,6 +621,34 @@ function newsletter_manager_dashboard() {
                         : 'Newsletter added successfully!';
                     echo '<div class="notice notice-success is-dismissible"><p>' . esc_html($message) . '</p></div>';
                 }
+            }
+        }
+    }
+
+    // Handle adding a digital (online) newsletter
+    if (isset($_POST['add_digital_newsletter'])) {
+        if (!isset($_POST['add_digital_nonce']) || !wp_verify_nonce($_POST['add_digital_nonce'], 'add_digital_action')) {
+            wp_die('Security check failed');
+        }
+
+        $link_url = newsletter_manager_clean_url(isset($_POST['link_url']) ? wp_unslash($_POST['link_url']) : '');
+        $display_name = isset($_POST['display_name']) ? sanitize_text_field(wp_unslash($_POST['display_name'])) : '';
+
+        if ($link_url === '') {
+            echo '<div class="notice notice-error is-dismissible"><p>Enter a full web address starting with https://</p></div>';
+        } elseif ($display_name === '') {
+            echo '<div class="notice notice-error is-dismissible"><p>Please enter a display name.</p></div>';
+        } elseif (newsletter_manager_link_exists($link_url)) {
+            echo '<div class="notice notice-error is-dismissible"><p>That newsletter link has already been added.</p></div>';
+        } else {
+            $saved = newsletter_manager_insert_entry($display_name, '', $_POST['week'], $_POST['term'], $_POST['year'], $link_url);
+            if (is_wp_error($saved)) {
+                echo '<div class="notice notice-error is-dismissible"><p>' . esc_html($saved->get_error_message()) . '</p></div>';
+            } else {
+                $message = ($saved === 'archived')
+                    ? 'Digital newsletter added and archived successfully!'
+                    : 'Digital newsletter added successfully!';
+                echo '<div class="notice notice-success is-dismissible"><p>' . esc_html($message) . '</p></div>';
             }
         }
     }
@@ -614,6 +778,7 @@ function newsletter_manager_dashboard() {
         <!-- Add action buttons -->
         <a href="#" class="page-title-action" onclick="showAddNewForm()">Add New</a>
         <a href="#" class="page-title-action" onclick="showBulkUploadForm()">Bulk Upload</a>
+        <a href="#" class="page-title-action" onclick="showDigitalForm(); return false;">Add Digital Newsletter</a>
         <hr class="wp-header-end">
 
         <!-- Add New Newsletter Form (hidden by default) -->
@@ -687,6 +852,80 @@ function newsletter_manager_dashboard() {
             </form>
         </div>
 
+        <!-- Add Digital Newsletter Form (hidden by default) -->
+        <div id="digital-form" style="display: none; margin-top: 20px; padding: 20px; background: #f8f9fa; border: 1px solid #ddd;">
+            <h3>Add Digital Newsletter</h3>
+            <p class="description">For newsletters published online, such as on Naavi / iNewsletter. The website links to the newsletter and it opens in a new tab.</p>
+            <form method="post">
+                <?php wp_nonce_field('add_digital_action', 'add_digital_nonce'); ?>
+                <table class="form-table">
+                    <tr>
+                        <th scope="row">Newsletter Link</th>
+                        <td>
+                            <input type="url"
+                                   name="link_url"
+                                   id="digital_link_url"
+                                   class="regular-text"
+                                   placeholder="https://newsletters.naavi.com/i/..."
+                                   required>
+                            <button type="button" class="button" id="digital_fetch_button" onclick="fetchDigitalDetails()">Get Details</button>
+                            <p class="description" id="digital_fetch_info">Paste the link, then click Get Details to fill in the name and year.</p>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th scope="row">Week</th>
+                        <td>
+                            <select name="week" id="digital_week" required onchange="updateDigitalDisplayName()">
+                                <?php for ($i = 1; $i <= 11; $i++) : ?>
+                                    <option value="<?php echo $i; ?>">Week <?php echo $i; ?></option>
+                                <?php endfor; ?>
+                            </select>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th scope="row">Term</th>
+                        <td>
+                            <select name="term" id="digital_term" required onchange="updateDigitalDisplayName()">
+                                <?php for ($i = 1; $i <= 4; $i++) : ?>
+                                    <option value="<?php echo $i; ?>">Term <?php echo $i; ?></option>
+                                <?php endfor; ?>
+                            </select>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th scope="row">Year</th>
+                        <td>
+                            <select name="year" id="digital_year" required onchange="updateDigitalDisplayName()">
+                                <?php
+                                $current_year = date('Y');
+                                for ($i = $current_year; $i >= $current_year - 5; $i--) :
+                                ?>
+                                    <option value="<?php echo $i; ?>"><?php echo $i; ?></option>
+                                <?php endfor; ?>
+                            </select>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th scope="row">Display Name</th>
+                        <td>
+                            <input type="text"
+                                   name="display_name"
+                                   id="digital_display_name"
+                                   class="regular-text"
+                                   required>
+                        </td>
+                    </tr>
+                </table>
+                <p class="submit">
+                    <input type="submit"
+                           name="add_digital_newsletter"
+                           class="button button-primary"
+                           value="Add Digital Newsletter">
+                    <button type="button" class="button" onclick="hideDigitalForm()">Cancel</button>
+                </p>
+            </form>
+        </div>
+
         <!-- Bulk Upload Form (hidden by default) -->
         <div id="bulk-upload-form" style="display: none; margin-top: 20px; padding: 20px; background: #f8f9fa; border: 1px solid #ddd;">
             <h3>Bulk Upload Newsletters</h3>
@@ -722,6 +961,7 @@ function newsletter_manager_dashboard() {
             function showAddNewForm() {
                 document.getElementById('add-new-form').style.display = 'block';
                 document.getElementById('bulk-upload-form').style.display = 'none';
+                document.getElementById('digital-form').style.display = 'none';
             }
 
             function hideAddNewForm() {
@@ -731,10 +971,86 @@ function newsletter_manager_dashboard() {
             function showBulkUploadForm() {
                 document.getElementById('bulk-upload-form').style.display = 'block';
                 document.getElementById('add-new-form').style.display = 'none';
+                document.getElementById('digital-form').style.display = 'none';
             }
 
             function hideBulkUploadForm() {
                 document.getElementById('bulk-upload-form').style.display = 'none';
+            }
+
+            // Digital (online) newsletters
+            var digitalFetchNonce = '<?php echo esc_js(wp_create_nonce('newsletter_manager_fetch_link')); ?>';
+            var digitalTitle = '';
+
+            function showDigitalForm() {
+                document.getElementById('digital-form').style.display = 'block';
+                document.getElementById('add-new-form').style.display = 'none';
+                document.getElementById('bulk-upload-form').style.display = 'none';
+            }
+
+            function hideDigitalForm() {
+                document.getElementById('digital-form').style.display = 'none';
+            }
+
+            // Rebuild the display name from the fetched title when week, term or year change
+            function updateDigitalDisplayName() {
+                if (!digitalTitle) {
+                    return;
+                }
+                document.getElementById('digital_display_name').value = formatDisplayName(
+                    digitalTitle,
+                    document.getElementById('digital_week').value,
+                    document.getElementById('digital_term').value,
+                    document.getElementById('digital_year').value
+                );
+            }
+
+            function fetchDigitalDetails() {
+                var url = document.getElementById('digital_link_url').value.trim();
+                var info = document.getElementById('digital_fetch_info');
+                var button = document.getElementById('digital_fetch_button');
+
+                if (!url) {
+                    info.textContent = 'Paste the newsletter link first.';
+                    return;
+                }
+
+                button.disabled = true;
+                info.textContent = 'Reading newsletter...';
+
+                var body = new URLSearchParams();
+                body.append('action', 'newsletter_manager_fetch_link_meta');
+                body.append('nonce', digitalFetchNonce);
+                body.append('url', url);
+
+                fetch(ajaxurl, { method: 'POST', credentials: 'same-origin', body: body })
+                    .then(function(response) { return response.json().catch(function() { return null; }); })
+                    .then(function(result) {
+                        if (!result || !result.success) {
+                            info.textContent = (result && typeof result.data === 'string') ? result.data : 'Could not read that page.';
+                            return;
+                        }
+                        var meta = result.data;
+                        var yearSelect = document.getElementById('digital_year');
+                        if (meta.year && yearSelect.querySelector('option[value="' + meta.year + '"]')) {
+                            yearSelect.value = meta.year;
+                        }
+                        digitalTitle = meta.title || '';
+                        updateDigitalDisplayName();
+
+                        var found = [];
+                        if (meta.full_title) { found.push(meta.full_title); }
+                        if (meta.date) { found.push('published ' + meta.date); }
+                        info.textContent = found.length
+                            ? 'Found: ' + found.join(', ') + '. Check the week and term.'
+                            : 'No details found. Fill in the display name yourself.';
+                    })
+                    .catch(function() {
+                        info.textContent = 'Could not read that page.';
+                    })
+                    .then(function() {
+                        button.disabled = false;
+                    });
             }
             
             // Toggle inline edit form visibility
@@ -853,7 +1169,7 @@ function newsletter_manager_dashboard() {
                 <thead>
                     <tr>
                         <th scope="col">Display Name</th>
-                        <th scope="col">File Name</th>
+                        <th scope="col">File / Link</th>
                         <th scope="col">Week</th>
                         <th scope="col">Term</th>
                         <th scope="col">Year</th>
@@ -870,7 +1186,7 @@ function newsletter_manager_dashboard() {
                     ?>
                         <tr id="row-<?php echo $entry->id; ?>">
                             <td><?php echo esc_html($entry->display_name); ?></td>
-                            <td><?php echo esc_html($entry->file_name); ?></td>
+                            <td style="word-break: break-all;"><?php if (!empty($entry->link_url)) : ?>Digital: <a href="<?php echo esc_url($entry->link_url); ?>" target="_blank" rel="noopener"><?php echo esc_html($entry->link_url); ?></a><?php else : ?><?php echo esc_html($entry->file_name); ?><?php endif; ?></td>
                             <td>Week <?php echo esc_html($entry->week); ?></td>
                             <td>Term <?php echo esc_html($entry->term); ?></td>
                             <td><?php echo esc_html($entry->year); ?></td>
@@ -889,6 +1205,15 @@ function newsletter_manager_dashboard() {
                                     <?php wp_nonce_field('update_newsletter_action', 'update_newsletter_nonce'); ?>
                                     <input type="hidden" name="entry_id" value="<?php echo $entry->id; ?>">
                                     <table class="form-table">
+                                        <?php if (!empty($entry->link_url)) : ?>
+                                        <tr>
+                                            <th scope="row">Newsletter Link</th>
+                                            <td>
+                                                <input type="url" name="link_url" class="regular-text" required value="<?php echo esc_attr($entry->link_url); ?>">
+                                                <p class="description">Digital newsletter. The website links to this address.</p>
+                                            </td>
+                                        </tr>
+                                        <?php else : ?>
                                         <tr>
                                             <th scope="row">Current File</th>
                                             <td>
@@ -912,6 +1237,7 @@ function newsletter_manager_dashboard() {
                                                 <p class="description">Upload a new file to replace the current one. This will override the rename option above.</p>
                                             </td>
                                         </tr>
+                                        <?php endif; ?>
                                         <tr>
                                             <th scope="row">Week</th>
                                             <td>
@@ -1281,7 +1607,7 @@ function newsletter_manager_list_shortcode($atts) {
     if (!empty($entries)) {
         $output .= '<ul style="list-style: none; padding-left: 0;">';
         foreach ($entries as $entry) {
-            $file_url = trailingslashit($upload_dir['url']) . basename($entry->file_name);
+            $file_url = newsletter_manager_entry_url($entry, $upload_dir);
             $output .= sprintf(
                 '<li style="margin-bottom: 10px;"><a href="%s" target="_blank">%s</a></li>',
                 esc_url($file_url),
@@ -1348,7 +1674,7 @@ function newsletter_manager_latest_shortcode($atts) {
     if (!empty($entries)) {
         $output .= '<ul style="list-style: none; padding-left: 0;">';
         foreach ($entries as $entry) {
-            $file_url = trailingslashit($upload_dir['url']) . basename($entry->file_name);
+            $file_url = newsletter_manager_entry_url($entry, $upload_dir);
             $output .= sprintf(
                 '<li style="margin-bottom: 10px;"><a href="%s" target="_blank">%s</a></li>',
                 esc_url($file_url),
@@ -1450,7 +1776,7 @@ function newsletter_manager_archive_shortcode($atts) {
                 });
                 
                 foreach ($term_entries as $entry) {
-                    $file_url = trailingslashit($upload_dir['url']) . basename($entry->file_name);
+                    $file_url = newsletter_manager_entry_url($entry, $upload_dir);
                     $output .= sprintf(
                         '<li><a href="%s" target="_blank">%s</a></li>',
                         esc_url($file_url),
@@ -1512,7 +1838,7 @@ function newsletter_manager_archive_page() {
         }
 
         $id = intval($_POST['entry_id']);
-        $display_name = sanitize_text_field($_POST['display_name']);
+        $display_name = sanitize_text_field(wp_unslash($_POST['display_name']));
         $week = intval($_POST['week']);
         $term = intval($_POST['term']);
         $year = intval($_POST['year']);
@@ -1525,21 +1851,36 @@ function newsletter_manager_archive_page() {
         );
         $update_format = array('%s', '%d', '%d', '%d');
 
-        $current_entry = $wpdb->get_row($wpdb->prepare("SELECT file_name FROM $archive_table_name WHERE id = %d", $id));
+        $current_entry = $wpdb->get_row($wpdb->prepare("SELECT file_name, link_url FROM $archive_table_name WHERE id = %d", $id));
         if (!$current_entry) {
             echo '<div class="notice notice-error is-dismissible"><p>Archived newsletter not found.</p></div>';
             return;
         }
 
-        $new_filename = newsletter_manager_replace_or_rename($current_entry->file_name);
-        if (is_wp_error($new_filename)) {
-            echo '<div class="notice notice-error is-dismissible"><p>' . esc_html($new_filename->get_error_message()) . '</p></div>';
-            return;
-        }
-
-        if ($new_filename !== basename($current_entry->file_name)) {
-            $update_data['file_name'] = $new_filename;
+        if (!empty($current_entry->link_url)) {
+            // Digital newsletter: the link can be changed, there is no file
+            $new_link = newsletter_manager_clean_url(isset($_POST['link_url']) ? wp_unslash($_POST['link_url']) : '');
+            if ($new_link === '') {
+                echo '<div class="notice notice-error is-dismissible"><p>Enter a full web address starting with https://</p></div>';
+                return;
+            }
+            if ($new_link !== $current_entry->link_url && newsletter_manager_link_exists($new_link, $archive_table_name, $id)) {
+                echo '<div class="notice notice-error is-dismissible"><p>That newsletter link has already been added.</p></div>';
+                return;
+            }
+            $update_data['link_url'] = $new_link;
             $update_format[] = '%s';
+        } else {
+            $new_filename = newsletter_manager_replace_or_rename($current_entry->file_name);
+            if (is_wp_error($new_filename)) {
+                echo '<div class="notice notice-error is-dismissible"><p>' . esc_html($new_filename->get_error_message()) . '</p></div>';
+                return;
+            }
+
+            if ($new_filename !== basename($current_entry->file_name)) {
+                $update_data['file_name'] = $new_filename;
+                $update_format[] = '%s';
+            }
         }
 
         // Update database
@@ -1574,12 +1915,13 @@ function newsletter_manager_archive_page() {
                     array(
                         'display_name' => $entry->display_name,
                         'file_name' => $entry->file_name,
+                        'link_url' => $entry->link_url,
                         'week' => $entry->week,
                         'term' => $entry->term,
                         'year' => $entry->year,
                         'created_at' => $entry->created_at
                     ),
-                    array('%s', '%s', '%d', '%d', '%d', '%s')
+                    array('%s', '%s', '%s', '%d', '%d', '%d', '%s')
                 );
                 
                 if ($result) {
@@ -1608,7 +1950,7 @@ function newsletter_manager_archive_page() {
             <thead>
                 <tr>
                     <th scope="col">Display Name</th>
-                    <th scope="col">File Name</th>
+                    <th scope="col">File / Link</th>
                     <th scope="col">Week</th>
                     <th scope="col">Term</th>
                     <th scope="col">Year</th>
@@ -1626,7 +1968,7 @@ function newsletter_manager_archive_page() {
                     ?>
                     <tr id="archive-row-<?php echo $entry->id; ?>">
                         <td><?php echo esc_html($entry->display_name); ?></td>
-                        <td><?php echo esc_html($entry->file_name); ?></td>
+                        <td style="word-break: break-all;"><?php if (!empty($entry->link_url)) : ?>Digital: <a href="<?php echo esc_url($entry->link_url); ?>" target="_blank" rel="noopener"><?php echo esc_html($entry->link_url); ?></a><?php else : ?><?php echo esc_html($entry->file_name); ?><?php endif; ?></td>
                         <td>Week <?php echo esc_html($entry->week); ?></td>
                         <td>Term <?php echo esc_html($entry->term); ?></td>
                         <td><?php echo esc_html($entry->year); ?></td>
@@ -1647,6 +1989,15 @@ function newsletter_manager_archive_page() {
                                 <?php wp_nonce_field('update_archive_action', 'update_archive_nonce'); ?>
                                 <input type="hidden" name="entry_id" value="<?php echo $entry->id; ?>">
                                 <table class="form-table">
+                                    <?php if (!empty($entry->link_url)) : ?>
+                                    <tr>
+                                        <th scope="row">Newsletter Link</th>
+                                        <td>
+                                            <input type="url" name="link_url" class="regular-text" required value="<?php echo esc_attr($entry->link_url); ?>">
+                                            <p class="description">Digital newsletter. The website links to this address.</p>
+                                        </td>
+                                    </tr>
+                                    <?php else : ?>
                                     <tr>
                                         <th scope="row">Current File</th>
                                         <td>
@@ -1670,6 +2021,7 @@ function newsletter_manager_archive_page() {
                                             <p class="description">Upload a new file to replace the current one. This will override the rename option above.</p>
                                         </td>
                                     </tr>
+                                    <?php endif; ?>
                                     <tr>
                                         <th scope="row">Week</th>
                                         <td>
@@ -1794,13 +2146,14 @@ function newsletter_manager_process_archiving() {
             array(
                 'display_name' => $entry->display_name,
                 'file_name' => $entry->file_name,
+                'link_url' => $entry->link_url,
                 'week' => $entry->week,
                 'term' => $entry->term,
                 'year' => $entry->year,
                 'created_at' => $entry->created_at,
                 'archived_at' => current_time('mysql')
             ),
-            array('%s', '%s', '%d', '%d', '%d', '%s', '%s')
+            array('%s', '%s', '%s', '%d', '%d', '%d', '%s', '%s')
         );
 
         if ($result) {
@@ -1842,13 +2195,14 @@ function newsletter_manager_archive_specific_year($year_to_archive) {
             array(
                 'display_name' => $entry->display_name,
                 'file_name' => $entry->file_name,
+                'link_url' => $entry->link_url,
                 'week' => intval($entry->week),  // Ensure integer
                 'term' => intval($entry->term),  // Ensure integer
                 'year' => intval($entry->year),  // Ensure integer
                 'created_at' => $entry->created_at,
                 'archived_at' => current_time('mysql')
             ),
-            array('%s', '%s', '%d', '%d', '%d', '%s', '%s')
+            array('%s', '%s', '%s', '%d', '%d', '%d', '%s', '%s')
         );
         
         if ($result) {
